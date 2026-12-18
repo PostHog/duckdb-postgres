@@ -3,6 +3,7 @@
 #include <libpq-fe.h>
 
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
@@ -171,8 +172,19 @@ void PostgresGlobalState::SetConnection(shared_ptr<OwnedPostgresConnection> conn
 	this->connection = PostgresConnection(std::move(connection));
 }
 
+// postgres_scan and postgres_scan_pushdown connect to a user-supplied connection string instead of going through an
+// attached catalog, so they are only allowed while external access is enabled. The check is repeated during
+// initialization because a scan can be bound (e.g. in a prepared statement) before external access is disabled.
+// Scans of attached catalogs (non-empty catalog_name) are not affected.
+static void CheckDirectScanAllowed(ClientContext &context) {
+	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
+		throw PermissionException("Scanning Postgres databases is disabled through configuration");
+	}
+}
+
 static unique_ptr<FunctionData> PostgresBind(ClientContext &context, TableFunctionBindInput &input,
                                              vector<LogicalType> &return_types, vector<string> &names) {
+	CheckDirectScanAllowed(context);
 	auto bind_data = make_uniq<PostgresBindData>(context);
 
 	bind_data->dsn = input.inputs[0].GetValue<string>();
@@ -322,6 +334,9 @@ static void PostgresScanConnect(ClientContext &context, PostgresConnection &conn
 static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContext &context,
                                                                     TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->Cast<PostgresBindData>();
+	if (bind_data.catalog_name.empty()) {
+		CheckDirectScanAllowed(context);
+	}
 	auto result = make_uniq<PostgresGlobalState>(PostgresMaxThreads(context, input.bind_data.get()));
 	optional_ptr<PostgresCatalog> pg_catalog = nullptr;
 	dbconnector::attached::AttachedCatalog attached_catalog;
@@ -473,6 +488,9 @@ static unique_ptr<LocalTableFunctionState> PostgresInitLocalState(ExecutionConte
                                                                   TableFunctionInitInput &input,
                                                                   GlobalTableFunctionState *global_state) {
 	auto &gstate = global_state->Cast<PostgresGlobalState>();
+	if (input.bind_data->Cast<PostgresBindData>().catalog_name.empty()) {
+		CheckDirectScanAllowed(context.client);
+	}
 	return GetLocalState(context.client, input, gstate);
 }
 

@@ -1,10 +1,17 @@
 # name: test/sql/storage/attach_external_access.test
-# description: Test that we cannot attach new databases if external access is disabled
+# description: Test that we cannot connect to new Postgres databases if external access is disabled
 # group: [storage]
 
 require postgres_scanner
 
 require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# use the extension before disabling external access, so that it is loaded and the checks below are not hit by
+# extension (auto)loading being disabled instead
+query I
+SELECT * FROM postgres_scan('dbname=postgresscanner', 'some_schema', 'some_table')
+----
+two
 
 statement ok
 SET enable_external_access=false
@@ -12,4 +19,19 @@ SET enable_external_access=false
 statement error
 ATTACH 'dbname=postgresscanner' AS simple (TYPE POSTGRES)
 ----
-disabled through configuration
+Permission Error: Attaching Postgres databases is disabled through configuration
+
+statement error
+SELECT * FROM postgres_scan('dbname=postgresscanner', 'some_schema', 'some_table')
+----
+Permission Error: Scanning Postgres databases is disabled through configuration
+
+statement error
+SELECT * FROM postgres_scan_pushdown('dbname=postgresscanner', 'some_schema', 'some_table')
+----
+Permission Error: Scanning Postgres databases is disabled through configuration
+
+statement error
+CALL postgres_attach('dbname=postgresscanner', source_schema='some_schema')
+----
+Permission Error: Attaching Postgres databases is disabled through configuration
