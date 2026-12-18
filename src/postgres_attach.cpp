@@ -1,5 +1,6 @@
 #include "duckdb.hpp"
 
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "postgres_filter_pushdown.hpp"
 #include "postgres_scanner.hpp"
@@ -18,8 +19,17 @@ struct AttachFunctionData : public TableFunctionData {
 	string dsn = "";
 };
 
+// postgres_attach connects to a user-supplied connection string, so it is only allowed while external access is
+// enabled. The check is repeated at execution time because the call can be bound before external access is disabled.
+static void CheckPostgresAttachAllowed(ClientContext &context) {
+	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
+		throw PermissionException("Attaching Postgres databases is disabled through configuration");
+	}
+}
+
 static unique_ptr<FunctionData> AttachBind(ClientContext &context, TableFunctionBindInput &input,
                                            vector<LogicalType> &return_types, vector<string> &names) {
+	CheckPostgresAttachAllowed(context);
 	auto result = make_uniq<AttachFunctionData>();
 	result->dsn = input.inputs[0].GetValue<string>();
 
@@ -41,6 +51,7 @@ static unique_ptr<FunctionData> AttachBind(ClientContext &context, TableFunction
 }
 
 static void AttachFunction(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	CheckPostgresAttachAllowed(context);
 	auto &data = (AttachFunctionData &)*data_p.bind_data;
 	if (data.finished) {
 		return;

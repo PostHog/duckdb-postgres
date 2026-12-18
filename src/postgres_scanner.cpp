@@ -3,6 +3,7 @@
 #include <libpq-fe.h>
 
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
@@ -171,8 +172,19 @@ void PostgresGlobalState::SetConnection(shared_ptr<OwnedPostgresConnection> conn
 	this->connection = PostgresConnection(std::move(connection));
 }
 
+// postgres_scan and postgres_scan_pushdown connect to a user-supplied connection string instead of going through an
+// attached catalog, so they are only allowed while external access is enabled. The check is done before every such
+// connection is opened - not only at bind time, because a scan can be bound (e.g. in a prepared statement) before
+// external access is disabled. Scans of attached catalogs use the catalog's connections and are not affected.
+static void CheckDirectScanAllowed(ClientContext &context) {
+	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
+		throw PermissionException("Scanning Postgres databases is disabled through configuration");
+	}
+}
+
 static unique_ptr<FunctionData> PostgresBind(ClientContext &context, TableFunctionBindInput &input,
                                              vector<LogicalType> &return_types, vector<string> &names) {
+	CheckDirectScanAllowed(context);
 	auto bind_data = make_uniq<PostgresBindData>(context);
 
 	bind_data->dsn = input.inputs[0].GetValue<string>();
@@ -336,6 +348,7 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		    bind_data.use_transaction ? transaction.GetConnection() : transaction.GetConnectionWithoutTransaction();
 		result->SetConnection(con.GetConnection());
 	} else {
+		CheckDirectScanAllowed(context);
 		auto con = PostgresConnection::Open(bind_data.dsn, bind_data.attach_path);
 		if (bind_data.use_transaction) {
 			PostgresScanConnect(context, con, string(), AccessMode::READ_ONLY, PostgresIsolationLevel::REPEATABLE_READ);
@@ -436,6 +449,7 @@ bool PostgresGlobalState::TryOpenNewConnection(ClientContext &context, PostgresL
 		lstate.connection = PostgresConnection(lstate.pool_connection.GetConnection().GetConnection());
 		PostgresScanConnect(context, lstate.connection, snapshot, pg_catalog->access_mode, pg_catalog->isolation_level);
 	} else {
+		CheckDirectScanAllowed(context);
 		lstate.connection = PostgresConnection::Open(bind_data.dsn, bind_data.attach_path);
 		PostgresScanConnect(context, lstate.connection, snapshot, AccessMode::READ_ONLY,
 		                    PostgresIsolationLevel::REPEATABLE_READ);
