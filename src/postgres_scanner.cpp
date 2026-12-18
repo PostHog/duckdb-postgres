@@ -173,9 +173,9 @@ void PostgresGlobalState::SetConnection(shared_ptr<OwnedPostgresConnection> conn
 }
 
 // postgres_scan and postgres_scan_pushdown connect to a user-supplied connection string instead of going through an
-// attached catalog, so they are only allowed while external access is enabled. The check is repeated during
-// initialization because a scan can be bound (e.g. in a prepared statement) before external access is disabled.
-// Scans of attached catalogs (non-empty catalog_name) are not affected.
+// attached catalog, so they are only allowed while external access is enabled. The check is done before every such
+// connection is opened - not only at bind time, because a scan can be bound (e.g. in a prepared statement) before
+// external access is disabled. Scans of attached catalogs use the catalog's connections and are not affected.
 static void CheckDirectScanAllowed(ClientContext &context) {
 	if (!Settings::Get<EnableExternalAccessSetting>(context)) {
 		throw PermissionException("Scanning Postgres databases is disabled through configuration");
@@ -334,9 +334,6 @@ static void PostgresScanConnect(ClientContext &context, PostgresConnection &conn
 static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContext &context,
                                                                     TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->Cast<PostgresBindData>();
-	if (bind_data.catalog_name.empty()) {
-		CheckDirectScanAllowed(context);
-	}
 	auto result = make_uniq<PostgresGlobalState>(PostgresMaxThreads(context, input.bind_data.get()));
 	optional_ptr<PostgresCatalog> pg_catalog = nullptr;
 	dbconnector::attached::AttachedCatalog attached_catalog;
@@ -351,6 +348,7 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		    bind_data.use_transaction ? transaction.GetConnection() : transaction.GetConnectionWithoutTransaction();
 		result->SetConnection(con.GetConnection());
 	} else {
+		CheckDirectScanAllowed(context);
 		auto con = PostgresConnection::Open(bind_data.dsn, bind_data.attach_path);
 		if (bind_data.use_transaction) {
 			PostgresScanConnect(context, con, string(), AccessMode::READ_ONLY, PostgresIsolationLevel::REPEATABLE_READ);
@@ -451,6 +449,7 @@ bool PostgresGlobalState::TryOpenNewConnection(ClientContext &context, PostgresL
 		lstate.connection = PostgresConnection(lstate.pool_connection.GetConnection().GetConnection());
 		PostgresScanConnect(context, lstate.connection, snapshot, pg_catalog->access_mode, pg_catalog->isolation_level);
 	} else {
+		CheckDirectScanAllowed(context);
 		lstate.connection = PostgresConnection::Open(bind_data.dsn, bind_data.attach_path);
 		PostgresScanConnect(context, lstate.connection, snapshot, AccessMode::READ_ONLY,
 		                    PostgresIsolationLevel::REPEATABLE_READ);
@@ -488,9 +487,6 @@ static unique_ptr<LocalTableFunctionState> PostgresInitLocalState(ExecutionConte
                                                                   TableFunctionInitInput &input,
                                                                   GlobalTableFunctionState *global_state) {
 	auto &gstate = global_state->Cast<PostgresGlobalState>();
-	if (input.bind_data->Cast<PostgresBindData>().catalog_name.empty()) {
-		CheckDirectScanAllowed(context.client);
-	}
 	return GetLocalState(context.client, input, gstate);
 }
 
