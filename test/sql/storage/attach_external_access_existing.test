@@ -12,10 +12,14 @@ statement ok
 ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
 
 statement ok
-CREATE OR REPLACE TABLE s.external_access_existing(i INTEGER)
+CREATE OR REPLACE TABLE s.external_access_existing AS FROM range(1000000) t(i)
 
 statement ok
-INSERT INTO s.external_access_existing SELECT * FROM range(100000)
+CALL postgres_execute('s', 'ANALYZE external_access_existing')
+
+# parallel scans need a read-only attachment and an up-to-date page count
+statement ok
+ATTACH 'dbname=postgresscanner' AS s_ro (TYPE POSTGRES, READ_ONLY)
 
 query I
 SELECT * FROM postgres_scan('dbname=postgresscanner', 'some_schema', 'some_table')
@@ -69,6 +73,15 @@ statement ok
 EXECUTE attach_prepared
 
 statement ok
+SET threads=10
+
+statement ok
+SET pg_pages_per_task=1
+
+statement ok
+SET pg_connection_limit=4
+
+statement ok
 SET enable_external_access=false
 
 # connecting to a new database through a connection string is no longer allowed
@@ -80,6 +93,11 @@ Permission Error: Scanning Postgres databases is disabled through configuration
 
 statement error
 SELECT * FROM postgres_scan_pushdown('dbname=postgresscanner', 'some_schema', 'some_table')
+----
+Permission Error: Scanning Postgres databases is disabled through configuration
+
+statement error
+PREPARE scan_prepared_after AS SELECT * FROM postgres_scan('dbname=postgresscanner', 'some_schema', 'some_table')
 ----
 Permission Error: Scanning Postgres databases is disabled through configuration
 
@@ -135,28 +153,47 @@ SELECT * FROM postgres_query('s', 'SELECT 42')
 statement ok
 CALL postgres_execute('s', 'SELECT 1')
 
-statement ok
-INSERT INTO s.external_access_existing VALUES (100000)
+# a parallel scan opens new connections through the connection pool of the attached database
 
 statement ok
-UPDATE s.external_access_existing SET i = i + 1 WHERE i = 100000
+CALL enable_logging('PostgresQueryLog')
 
-# parallel scans open additional connections through the connection pool
 statement ok
-SET pg_pages_per_task=1
+CREATE TEMPORARY TABLE pool_before AS SELECT cache_misses FROM postgres_configure_pool(catalog_name='s_ro')
 
 query II
-SELECT COUNT(*), SUM(i) FROM s.external_access_existing
+SELECT COUNT(*), SUM(i) FROM s_ro.external_access_existing
 ----
-100001	5000050001
+1000000	499999500000
+
+# count > 1 proves that the scan did not just use the main transaction's connection
+query I
+SELECT COUNT(*) > 1
+FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE 'BEGIN TRANSACTION%'
+----
+1
+
+# a pool cache miss means a new connection was created
+query I
+SELECT p.cache_misses > b.cache_misses
+FROM postgres_configure_pool(catalog_name='s_ro') p, pool_before b
+----
+1
+
+statement ok
+INSERT INTO s.external_access_existing VALUES (1000000)
+
+statement ok
+UPDATE s.external_access_existing SET i = i + 1 WHERE i = 1000000
 
 statement ok
 CALL pg_clear_cache()
 
-query I
-SELECT COUNT(*) FROM s.external_access_existing
+query II
+SELECT COUNT(*), MAX(i) FROM s.external_access_existing
 ----
-100001
+1000001	1000001
 
 statement ok
 DROP TABLE s.external_access_existing
